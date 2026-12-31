@@ -40,6 +40,13 @@ class TaskManagerNode(Node):
             10
         )
 
+        self.gui_command_sub = self.create_subscription(
+            String,
+            "/robot_gui_command",
+            self.gui_command_callback,
+            10
+        )
+
         self.target_pub = self.create_publisher(Point, "/camera/target_coords", 10)
         self.status_pub = self.create_publisher(String, "/task_status", 10)
 
@@ -90,6 +97,10 @@ class TaskManagerNode(Node):
         self.current_target_type = None
 
         self.state = "WAIT_OBJECTS"
+
+        # GUI stop komutundan sonra, home hareketi tamamlanana kadar hedef gönderilmez.
+        self.stopped = False
+        self.home_requested = False
 
         self.last_target_sent_time = 0.0
         self.motion_timeout_sec = 12.0
@@ -164,7 +175,29 @@ class TaskManagerNode(Node):
 
         self.detected_objects = objects
 
+    def gui_command_callback(self, msg):
+        command = msg.data.strip().lower()
+
+        if command == "stop":
+            self.stopped = True
+            self.home_requested = False
+            self.current_object = None
+            self.current_target_type = None
+            self.state = "STOPPED"
+            self.get_logger().warn("🛑 Görev durduruldu. Devam etmek için home komutu bekleniyor.")
+
+        elif command == "home" and self.stopped:
+            self.home_requested = True
+
     def motion_done_callback(self, msg):
+        if self.stopped:
+            if msg.data and self.home_requested:
+                self.stopped = False
+                self.home_requested = False
+                self.state = "WAIT_OBJECTS"
+                self.get_logger().info("▶️ Home tamamlandı. Görev akışı devam ediyor.")
+            return
+
         if msg.data:
             self.get_logger().info(f"✅ Hareket tamamlandı: {self.current_target_type}")
             self.handle_motion_success()
@@ -310,6 +343,10 @@ class TaskManagerNode(Node):
 
     def state_loop(self):
         self.publish_status(self.state)
+
+        if self.stopped:
+            return
+
         self.check_motion_timeout()
 
         if self.state == "WAIT_OBJECTS":

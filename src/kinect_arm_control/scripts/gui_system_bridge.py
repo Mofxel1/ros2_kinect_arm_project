@@ -31,6 +31,10 @@ class GuiSystemBridge(Node):
 
         self.success_motion_count = 0
 
+        # Stop sonrası, home hareketi tamamlanana kadar arıza durumu korunur.
+        self.stopped = False
+        self.home_requested = False
+
         # Mevcut sistem akışı:
         # 1) object
         # 2) class_target
@@ -86,6 +90,9 @@ class GuiSystemBridge(Node):
         self.get_logger().info("✅ GUI System Bridge aktif.")
 
     def detected_objects_callback(self, msg: Float32MultiArray):
+        if self.stopped:
+            return
+
         data = list(msg.data)
 
         if len(data) < 5:
@@ -147,6 +154,13 @@ class GuiSystemBridge(Node):
         )
 
     def motion_done_callback(self, msg: Bool):
+        if self.stopped:
+            if msg.data and self.home_requested:
+                self.stopped = False
+                self.home_requested = False
+                self.publish_fault("none")
+            return
+
         if not msg.data:
             self.get_logger().warn("⚠️ Hareket başarısız bildirildi.")
             self.publish_fault("robot_error")
@@ -185,13 +199,16 @@ class GuiSystemBridge(Node):
 
         if command == "stop":
             self.get_logger().warn("🛑 GUI stop komutu alındı.")
+            self.stopped = True
+            self.home_requested = False
             self.reset_current_object()
             self.publish_fault("emergency_stop")
 
         elif command == "home":
+            self.home_requested = self.stopped
             self.get_logger().info("🏠 GUI home komutu alındı.")
 
-        elif command == "reset":
+        elif command == "reset" and not self.stopped:
             self.reset_current_object()
             self.publish_fault("none")
             self.get_logger().info("🔄 Bridge durumu sıfırlandı.")

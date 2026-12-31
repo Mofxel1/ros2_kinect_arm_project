@@ -2,6 +2,7 @@
 #include <chrono>
 #include <cmath>
 #include <algorithm>
+#include <atomic>
 #include <vector>
 #include <string>
 
@@ -35,6 +36,7 @@ public:
     ),
     robot_ready_(false),
     is_moving_(false),
+    stop_requested_(false),
     last_stamp_(0),
     L1_(0.183),
     L2_(0.220),
@@ -52,10 +54,22 @@ public:
       std::bind(&CppBrainNodeQueue::joint_state_callback, this, _1)
     );
 
+    gui_callback_group_ = this->create_callback_group(rclcpp::CallbackGroupType::Reentrant);
+
+    rclcpp::SubscriptionOptions gui_options;
+    gui_options.callback_group = gui_callback_group_;
+
     gui_command_sub_ = this->create_subscription<std_msgs::msg::String>(
       "/robot_gui_command",
       10,
-      std::bind(&CppBrainNodeQueue::gui_command_callback, this, _1)
+      std::bind(&CppBrainNodeQueue::gui_command_callback, this, _1),
+      gui_options
+    );
+
+    stop_timer_ = this->create_wall_timer(
+      std::chrono::milliseconds(100),
+      std::bind(&CppBrainNodeQueue::send_stop_if_moving, this),
+      gui_callback_group_
     );
 
     motion_done_pub_ = this->create_publisher<std_msgs::msg::Bool>(
@@ -87,36 +101,21 @@ private:
     system_fault_pub_->publish(msg);
   }
 
+  // Bu callback ayrı bir reentrant grupta çalışır. Böylece topic_callback
+  // execute() içinde beklerken de stop komutu hemen işlenir.
   void gui_command_callback(const std_msgs::msg::String::SharedPtr msg) {
     std::string command = msg->data;
     std::transform(command.begin(), command.end(), command.begin(), ::tolower);
 
     if (command == "stop") {
-      RCLCPP_WARN(this->get_logger(), "GUI stop komutu alindi.");
+      RCLCPP_WARN(this->get_logger(), "GUI stop komutu alindi. Home komutuna kadar yeni hedef kabul edilmeyecek.");
 
-      if (move_group_) {
-        move_group_->stop();
-      }
-
-      is_moving_ = false;
-      publish_done(false);
+      stop_requested_ = true;
+      send_stop_if_moving();
       publish_fault("emergency_stop");
 
     } else if (command == "home") {
       RCLCPP_INFO(this->get_logger(), "GUI home komutu alindi. Home hedefi gonderiliyor.");
-
-      if (!robot_ready_ || !move_group_) {
-        RCLCPP_WARN(this->get_logger(), "Robot hazir degil. Home komutu reddedildi.");
-        publish_done(false);
-        publish_fault("robot_error");
-        return;
-      }
-
-      if (is_moving_) {
-        RCLCPP_WARN(this->get_logger(), "Robot hareket halindeyken home komutu reddedildi.");
-        publish_done(false);
-        return;
-      }
 
       auto home_msg = std::make_shared<geometry_msgs::msg::Point>();
 
@@ -125,7 +124,7 @@ private:
       home_msg->y = 0.18;
       home_msg->z = 0.20;
 
-      topic_callback(home_msg);
+      move_to_target(home_msg, true);
 
     } else {
       RCLCPP_WARN(
@@ -133,6 +132,14 @@ private:
         "Bilinmeyen GUI komutu: %s",
         command.c_str()
       );
+    }
+  }
+
+  // Stop, planlama ile execute arasında gelirse tek mesaj boşa gidebilir.
+  // Bu yüzden timer, hareket bitene kadar stop göndermeyi sürdürür.
+  void send_stop_if_moving() {
+    if (stop_requested_ && is_moving_ && robot_ready_) {
+      move_group_->stop();
     }
   }
 
@@ -294,6 +301,16 @@ private:
   }
 
   void topic_callback(const geometry_msgs::msg::Point::SharedPtr msg) {
+    move_to_target(msg, false);
+  }
+
+  void report_stopped() {
+    RCLCPP_WARN(this->get_logger(), "🛑 Hareket stop komutuyla kesildi.");
+    publish_done(false);
+    publish_fault("emergency_stop");
+  }
+
+  void move_to_target(const geometry_msgs::msg::Point::SharedPtr msg, bool is_home) {
     if (!robot_ready_ || !move_group_) {
       RCLCPP_WARN(this->get_logger(), "⚠️ Robot henuz hazir degil. Hedef reddedildi.");
       publish_done(false);
@@ -301,9 +318,28 @@ private:
       return;
     }
 
-    if (is_moving_) {
+    // Kamera hedefi ve home komutu farklı thread'lerden gelebilir, yalnızca biri geçer.
+    bool expected = false;
+    if (!is_moving_.compare_exchange_strong(expected, true)) {
       RCLCPP_WARN(this->get_logger(), "⚠️ Robot zaten hareket ediyor. Yeni hedef reddedildi.");
+      if (!is_home) {
+        publish_done(false);
+      }
+      return;
+    }
+
+    // Fonksiyon nereden dönerse dönsün is_moving_ sıfırlanır.
+    struct MovingGuard {
+      std::atomic<bool>& flag;
+      ~MovingGuard() { flag = false; }
+    } moving_guard{is_moving_};
+
+    if (is_home) {
+      stop_requested_ = false;
+    } else if (stop_requested_) {
+      RCLCPP_WARN(this->get_logger(), "🛑 Robot durduruldu. Home komutu gelmeden hedef kabul edilmez.");
       publish_done(false);
+      publish_fault("emergency_stop");
       return;
     }
 
@@ -313,8 +349,6 @@ private:
       publish_fault("robot_error");
       return;
     }
-
-    is_moving_ = true;
 
     RCLCPP_INFO(
       this->get_logger(),
@@ -329,7 +363,6 @@ private:
     bool ik_ok = solve_ik(msg->x, msg->y, msg->z, target_joints);
 
     if (!ik_ok) {
-      is_moving_ = false;
       publish_done(false);
       publish_fault("target_unreachable");
       return;
@@ -341,7 +374,6 @@ private:
 
     if (!target_ok) {
       RCLCPP_WARN(this->get_logger(), "⚠️ Joint hedefleri MoveIt tarafindan reddedildi.");
-      is_moving_ = false;
       publish_done(false);
       publish_fault("robot_error");
       return;
@@ -353,9 +385,13 @@ private:
 
     if (plan_result != moveit::core::MoveItErrorCode::SUCCESS) {
       RCLCPP_WARN(this->get_logger(), "⚠️ CHOMP plan uretmedi.");
-      is_moving_ = false;
       publish_done(false);
       publish_fault("planning_error");
+      return;
+    }
+
+    if (stop_requested_) {
+      report_stopped();
       return;
     }
 
@@ -363,7 +399,9 @@ private:
 
     auto execute_result = move_group_->execute(plan);
 
-    if (execute_result == moveit::core::MoveItErrorCode::SUCCESS) {
+    if (stop_requested_) {
+      report_stopped();
+    } else if (execute_result == moveit::core::MoveItErrorCode::SUCCESS) {
       RCLCPP_INFO(this->get_logger(), "✅ Execute tamamlandi.");
       publish_done(true);
       publish_fault("none");
@@ -372,21 +410,22 @@ private:
       publish_done(false);
       publish_fault("robot_error");
     }
-
-    is_moving_ = false;
   }
 
   rclcpp::Subscription<geometry_msgs::msg::Point>::SharedPtr target_sub_;
   rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr joint_state_sub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr gui_command_sub_;
+  rclcpp::CallbackGroup::SharedPtr gui_callback_group_;
+  rclcpp::TimerBase::SharedPtr stop_timer_;
 
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr motion_done_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr system_fault_pub_;
 
   std::shared_ptr<moveit::planning_interface::MoveGroupInterface> move_group_;
 
-  bool robot_ready_;
-  bool is_moving_;
+  std::atomic<bool> robot_ready_;
+  std::atomic<bool> is_moving_;
+  std::atomic<bool> stop_requested_;
   int32_t last_stamp_;
 
   double L1_;
