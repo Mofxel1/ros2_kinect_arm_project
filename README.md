@@ -22,6 +22,7 @@ Proje, **Dijital İkiz (Digital Twin)** mantığıyla çalışmaktadır. Simüla
 * **Modüler Yapı:** Konfigürasyon ve kod birbirinden ayrılmıştır (`params.yaml` ile yönetim).
 * **ROS 2 Control:** `FakeSystem` donanım arayüzü ile gerçekçi motor simülasyonu.
 * **Çok Objeli Görev Akışı:** Algılanan birden fazla obje sıraya alınır; robot önce objeye, sonra sınıfına göre belirlenen bırakma noktasına gider.
+* **Operatör Arayüzü:** Robotun 3B dijital ikizi, kamera görüntüsü, atık sayaçları, arıza durumu ve Durdur / Home düğmeleri tek ekrandadır.
 
 ## 📂 Proje Yapısı
 
@@ -60,8 +61,10 @@ src/kinect_arm_control
 │   ├── detector_yolo_multi.py
 │   ├── eye_node_mobile.py
 │   ├── eye_node.py
+│   ├── gui_system_bridge.py
 │   ├── __init__.py
 │   ├── reachability.py
+│   ├── robot_arm_gui_mvp.py
 │   ├── robot_brain.py
 │   ├── stm_bridge.py
 │   ├── task_manager_node.py
@@ -224,6 +227,41 @@ Temel hareket sırası:
 3. Home / bekleme konumuna dön
 4. Sıradaki objeye geç
 ```
+
+## 🖥️ Operatör Arayüzü
+
+Arayüz için ek paketler:
+
+```bash
+pip install PyQt5 pybullet
+```
+
+Önce çok objeli görev sistemini başlatın. Ardından workspace'i source edilmiş iki ayrı terminalde, `kinect_arm_control/scripts` klasöründe şunları çalıştırın:
+
+```bash
+python3 gui_system_bridge.py
+```
+
+```bash
+python3 robot_arm_gui_mvp.py --urdf ../description/urdf/robot_montaj.urdf --camera-index 1 --ros2
+```
+
+`gui_system_bridge.py`, tespitleri ve hareket sonuçlarını arayüzün dinlediği topic'lere çevirir:
+
+| Topic | Yön | İçerik |
+| :--- | :--- | :--- |
+| `/robot_gui_command` | Arayüz → robot | `stop` veya `home` |
+| `/selected_waste` | Köprü → arayüz | Seçilen atığın sınıfı |
+| `/waste_sorted` | Köprü → arayüz | Ayrıştırması tamamlanan atık |
+| `/system_fault` | Robot ve köprü → arayüz | `none`, `emergency_stop`, `target_unreachable`, `planning_error`, `robot_error` |
+
+### Durdur ve Home nasıl çalışır?
+
+1. **Robotu Durdur** devam eden hareketi keser. Stop komutu ayrı bir ROS 2 callback grubunda işlenir, bu yüzden hareketin bitmesini beklemez.
+2. Robot durdurulmuş hâlde kalır, kameradan gelen yeni hedefler reddedilir.
+3. **Home Pozisyonuna Git** robotu bekleme konumuna götürür. Bu hareket tamamlanınca görev akışı yeniden başlar ve sıradaki obje seçilir.
+
+Bu düğme yazılımsal bir durdurmadır ve Gazebo simülasyonunda test edilmiştir. Gerçek robotta fiziksel acil durdurma butonunun yerini tutmaz.
 
 ## ⚠️ Notlar
 
