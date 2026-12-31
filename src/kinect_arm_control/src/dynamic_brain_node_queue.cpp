@@ -3,12 +3,14 @@
 #include <cmath>
 #include <algorithm>
 #include <vector>
+#include <string>
 
 #include <rclcpp/rclcpp.hpp>
 #include <moveit/move_group_interface/move_group_interface.h>
 #include <geometry_msgs/msg/point.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
 #include <std_msgs/msg/bool.hpp>
+#include <std_msgs/msg/string.hpp>
 #include <urdf_model/model.h>
 
 using std::placeholders::_1;
@@ -27,6 +29,7 @@ public:
   : Node(
       "dynamic_brain_node_queue",
       rclcpp::NodeOptions().parameter_overrides({
+        // Eski çalışan kodda true idi, bu yüzden dokunmuyoruz.
         rclcpp::Parameter("use_sim_time", true)
       })
     ),
@@ -49,14 +52,25 @@ public:
       std::bind(&CppBrainNodeQueue::joint_state_callback, this, _1)
     );
 
+    gui_command_sub_ = this->create_subscription<std_msgs::msg::String>(
+      "/robot_gui_command",
+      10,
+      std::bind(&CppBrainNodeQueue::gui_command_callback, this, _1)
+    );
+
     motion_done_pub_ = this->create_publisher<std_msgs::msg::Bool>(
       "/arm_motion_done",
       10
     );
 
+    system_fault_pub_ = this->create_publisher<std_msgs::msg::String>(
+      "/system_fault",
+      10
+    );
+
     RCLCPP_INFO(
       this->get_logger(),
-      "🧠 Queue Brain baslatildi. /camera/target_coords dinleniyor, /arm_motion_done yayinlanacak."
+      "🧠 Queue Brain baslatildi. /camera/target_coords dinleniyor, GUI stop komutu aktif."
     );
   }
 
@@ -67,6 +81,61 @@ private:
     motion_done_pub_->publish(msg);
   }
 
+  void publish_fault(const std::string& fault_code) {
+    std_msgs::msg::String msg;
+    msg.data = fault_code;
+    system_fault_pub_->publish(msg);
+  }
+
+  void gui_command_callback(const std_msgs::msg::String::SharedPtr msg) {
+    std::string command = msg->data;
+    std::transform(command.begin(), command.end(), command.begin(), ::tolower);
+
+    if (command == "stop") {
+      RCLCPP_WARN(this->get_logger(), "GUI stop komutu alindi.");
+
+      if (move_group_) {
+        move_group_->stop();
+      }
+
+      is_moving_ = false;
+      publish_done(false);
+      publish_fault("emergency_stop");
+
+    } else if (command == "home") {
+      RCLCPP_INFO(this->get_logger(), "GUI home komutu alindi. Home hedefi gonderiliyor.");
+
+      if (!robot_ready_ || !move_group_) {
+        RCLCPP_WARN(this->get_logger(), "Robot hazir degil. Home komutu reddedildi.");
+        publish_done(false);
+        publish_fault("robot_error");
+        return;
+      }
+
+      if (is_moving_) {
+        RCLCPP_WARN(this->get_logger(), "Robot hareket halindeyken home komutu reddedildi.");
+        publish_done(false);
+        return;
+      }
+
+      auto home_msg = std::make_shared<geometry_msgs::msg::Point>();
+
+      // Task manager logunda çalışan HOME hedefi:
+      home_msg->x = 0.30;
+      home_msg->y = 0.18;
+      home_msg->z = 0.20;
+
+      topic_callback(home_msg);
+
+    } else {
+      RCLCPP_WARN(
+        this->get_logger(),
+        "Bilinmeyen GUI komutu: %s",
+        command.c_str()
+      );
+    }
+  }
+
   void joint_state_callback(const sensor_msgs::msg::JointState::SharedPtr msg) {
     last_stamp_ = msg->header.stamp.sec;
 
@@ -74,6 +143,7 @@ private:
       rclcpp::sleep_for(std::chrono::seconds(1));
       init_moveit();
       robot_ready_ = true;
+      publish_fault("none");
     }
   }
 
@@ -227,6 +297,7 @@ private:
     if (!robot_ready_ || !move_group_) {
       RCLCPP_WARN(this->get_logger(), "⚠️ Robot henuz hazir degil. Hedef reddedildi.");
       publish_done(false);
+      publish_fault("robot_error");
       return;
     }
 
@@ -239,6 +310,7 @@ private:
     if (!move_group_->getCurrentState(1.0)) {
       RCLCPP_WARN(this->get_logger(), "⚠️ Current state alinamadi.");
       publish_done(false);
+      publish_fault("robot_error");
       return;
     }
 
@@ -259,6 +331,7 @@ private:
     if (!ik_ok) {
       is_moving_ = false;
       publish_done(false);
+      publish_fault("target_unreachable");
       return;
     }
 
@@ -270,6 +343,7 @@ private:
       RCLCPP_WARN(this->get_logger(), "⚠️ Joint hedefleri MoveIt tarafindan reddedildi.");
       is_moving_ = false;
       publish_done(false);
+      publish_fault("robot_error");
       return;
     }
 
@@ -281,6 +355,7 @@ private:
       RCLCPP_WARN(this->get_logger(), "⚠️ CHOMP plan uretmedi.");
       is_moving_ = false;
       publish_done(false);
+      publish_fault("planning_error");
       return;
     }
 
@@ -291,9 +366,11 @@ private:
     if (execute_result == moveit::core::MoveItErrorCode::SUCCESS) {
       RCLCPP_INFO(this->get_logger(), "✅ Execute tamamlandi.");
       publish_done(true);
+      publish_fault("none");
     } else {
       RCLCPP_WARN(this->get_logger(), "⚠️ Execute basarisiz.");
       publish_done(false);
+      publish_fault("robot_error");
     }
 
     is_moving_ = false;
@@ -301,7 +378,10 @@ private:
 
   rclcpp::Subscription<geometry_msgs::msg::Point>::SharedPtr target_sub_;
   rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr joint_state_sub_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr gui_command_sub_;
+
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr motion_done_pub_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr system_fault_pub_;
 
   std::shared_ptr<moveit::planning_interface::MoveGroupInterface> move_group_;
 

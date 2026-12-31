@@ -12,7 +12,7 @@ class ObstacleSpawner(Node):
         self.timer = self.create_timer(1.0, self.publish_obstacles)
         
         # --- AYARLAR ---
-        self.num_baskets = 3       # Üretilecek sepet sayısı (İstediğin gibi değiştir)
+        self.num_baskets = 3      # Üretilecek sepet sayısı (İstediğin gibi değiştir)
         self.gap_between = 0.05    # Sepetler arası boşluk (Mesafe: 5 cm = 0.05 m)
 
     def create_box(self, dimensions, position):
